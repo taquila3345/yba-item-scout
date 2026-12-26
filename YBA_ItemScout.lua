@@ -1,6 +1,6 @@
 --!nocheck
 --[[
-YBA Item Scout 4.1  |  один Luau-файл для Delta / MuMu (Android) / YBA (общий мир)
+YBA Item Scout 4.3  |  один Luau-файл для Delta / MuMu (Android) / YBA (общий мир)
 
 Назначение: консервативный сбор предметов, у которых в живом Workspace есть включённый
 ProximityPrompt (прямо в BasePart или внутри Model, как у предметов YBA). Скрипт НЕ является
@@ -176,11 +176,12 @@ local CONFIG = {
         Enabled = true,
         ItemName = "Lucky Arrow",
         Price = 75000,            -- живая цена карточки: $75,000 за x1
-        TriggerInventory = 0,     -- 0 = покупать при любой нехватке до 10, как только есть $75,000; 9 = только 10-ю
-        MaxInventory = 10,        -- живой лимит магазина: Amount "x/10"; при 10/10 покупки прекращаются
+        TriggerInventory = 0,     -- 0 = покупать при любой нехватке до максимума; 8 = только последнюю девятую
+        MaxInventory = 9,         -- максимум, который держим: 9 Lucky Arrows; при 9/9 покупки прекращаются
         GoalMoney = 1000000,      -- после покупки (и до неё) копим до $1,000,000
         CheckInterval = 0.40,     -- как часто перечитывать деньги/стрелы для статистики
         OpenTimeout = 4.0,
+        ShopSettle = 0.80,        -- дать окну магазина/обработчикам карточек стабилизироваться перед Action
         ConfirmTimeout = 4.0,
         ResultTimeout = 4.0,
         RetryCooldown = 20.0,     -- пауза после неудачной попытки, фарм при этом продолжается
@@ -3541,8 +3542,8 @@ do
         local c = cfg()
         if c.Enabled ~= true then return false, "disabled" end
         arrows = math.floor(tonumber(arrows) or 0)
-        local maxInv = math.max(1, math.floor(tonumber(c.MaxInventory) or 10))
-        local trigger = math.max(0, math.min(math.floor(tonumber(c.TriggerInventory) or 9), maxInv - 1))
+        local maxInv = math.max(1, math.floor(tonumber(c.MaxInventory) or 9))
+        local trigger = math.max(0, math.min(math.floor(tonumber(c.TriggerInventory) or 0), maxInv - 1))
         local price = tonumber(c.Price) or 75000
         if arrows >= maxInv then return false, "full" end
         if arrows < trigger then return false, "need-arrows" end
@@ -3562,8 +3563,8 @@ do
         if S.buyCooldownUntil and t < S.buyCooldownUntil then
             return string.format("Покупка не удалась · повтор через %.0f с", math.max(1, math.ceil(S.buyCooldownUntil - t)))
         end
-        local maxInv = math.max(1, math.floor(tonumber(c.MaxInventory) or 10))
-        local trigger = math.max(0, math.min(math.floor(tonumber(c.TriggerInventory) or 9), maxInv - 1))
+        local maxInv = math.max(1, math.floor(tonumber(c.MaxInventory) or 9))
+        local trigger = math.max(0, math.min(math.floor(tonumber(c.TriggerInventory) or 0), maxInv - 1))
         local price = tonumber(c.Price) or 75000
         local goal = tonumber(c.GoalMoney) or 1000000
         local money = A.money
@@ -3624,7 +3625,7 @@ do
         local ready = Buyer.shouldBuy(A.money, A.lucky)
         if not ready then return false, "not-needed" end
         local price = tonumber(c.Price) or 75000
-        local maxInv = math.max(1, math.floor(tonumber(c.MaxInventory) or 10))
+        local maxInv = math.max(1, math.floor(tonumber(c.MaxInventory) or 9))
         local itemName = tostring(c.ItemName or "Lucky Arrow")
         local itemLower = string.lower(itemName)
         local pg = autoPlayerGui()
@@ -3692,6 +3693,14 @@ do
         if not okOpen then cleanup(); return false, "открытие магазина: " .. tostring(openWhy) end
         local okWin, winWhy = waitFor(function() return safeGet(win, "Visible") == true end, c.OpenTimeout)
         if not okWin then cleanup(); return false, "магазин не открылся: " .. tostring(winWhy) end
+        autoPrint(string.format("LUCKY BUY: магазин открылся (деньги $%s, стрелы %d/%d), стабилизирую UI %.2f с",
+            formatInt(A.money), A.lucky, maxInv, tonumber(c.ShopSettle) or 0.80))
+        local settleUntil = now() + math.max(0, tonumber(c.ShopSettle) or 0.80)
+        while now() < settleUntil do
+            if not aliveGen(gen) then cleanup(); return false, "stale" end
+            task.wait(0.05)
+        end
+        if not aliveGen(gen) then cleanup(); return false, "stale" end
 
         local body = frame:FindFirstChild("Body")
         local grid = body and body:FindFirstChild("Grid")
@@ -3713,11 +3722,14 @@ do
             cleanup()
             return false, string.format("цена на карточке $%s ≠ ожидаемой $%s — покупка отменена", tostring(shownPrice), formatInt(price))
         end
+        autoPrint(string.format("LUCKY BUY: карточка %s найдена (Amount=%s, цена=$%s), нажимаю Action",
+            tostring(card.Name), tostring(safeGet(card:FindFirstChild("Amount", true), "Text")), formatInt(shownPrice)))
         local okAction, whyAction = fire(action, "MouseButton1Click")
         if not okAction then cleanup(); return false, "клик Action: " .. tostring(whyAction) end
         local confirm = frame:FindFirstChild("Confirm")
         local okConfirm, whyConfirm = waitFor(function() return confirm and safeGet(confirm, "Visible") == true end, c.ConfirmTimeout)
         if not okConfirm then cleanup(); return false, "окно подтверждения не открылось: " .. tostring(whyConfirm) end
+        autoPrint("LUCKY BUY: окно подтверждения открылось, проверяю товар и цену")
         local display = plainText(safeGet(confirm:FindFirstChild("Display"), "Text"))
         if not string.find(string.lower(display), itemLower, 1, true) then
             cleanup(); return false, "в подтверждении другой товар: " .. display
@@ -3874,7 +3886,7 @@ local function refreshUi(force)
         local A = Buyer.refresh(false)
         local acctCfg = CONFIG.AutoBuyLucky or {}
         local goal = math.max(1, tonumber(acctCfg.GoalMoney) or 1000000)
-        local maxLucky = math.max(1, tonumber(acctCfg.MaxInventory) or 10)
+        local maxLucky = math.max(1, tonumber(acctCfg.MaxInventory) or 9)
         local money = A.money
         if type(money) == "number" then
             ui.accountMoney.Text = Buyer.formatMoney(money) .. " $"
@@ -4024,7 +4036,7 @@ local function createUi()
         round(versionPill, 9)
         outline(versionPill, theme.stroke, 1, 0.25)
         make("TextLabel", {
-            Name = "Version", BackgroundTransparency = 1, Text = "v4.1", TextColor3 = theme.accentSoft,
+            Name = "Version", BackgroundTransparency = 1, Text = "v4.3", TextColor3 = theme.accentSoft,
             Font = medium, TextSize = math.max(8, math.floor(10 * scale)),
             TextXAlignment = Enum.TextXAlignment.Center, TextYAlignment = Enum.TextYAlignment.Center,
             Size = UDim2.new(1, 0, 1, 0), ZIndex = 4,
@@ -4260,7 +4272,7 @@ function saveLog()
     if not CONFIG.WriteLog or type(API.writefile) ~= "function" then return false end
     local ok = pcall(function()
         local lines = {
-            "=== YBA Item Scout 4.1 — журнал последнего запуска ===",
+            "=== YBA Item Scout 4.3 — журнал последнего запуска ===",
             "confirmed считается ТОЛЬКО по проверенной функции CONFIG.Feedback.",
             "Исчезновение модели после fireproximityprompt — unknown, не собранный предмет.",
             string.format("confirmed=%d sent=%d attempts=%d ignored=%d unknown=%d lostVisibility=%d errors=%d",
@@ -4435,12 +4447,12 @@ Exported.GetState = function()
             money = account and account.money or nil, luckyArrows = account and account.lucky or 0,
             mysteriousArrows = account and account.mysterious or 0,
             goalMoney = tonumber(CONFIG.AutoBuyLucky.GoalMoney) or 1000000,
-            luckyMax = tonumber(CONFIG.AutoBuyLucky.MaxInventory) or 10,
+            luckyMax = tonumber(CONFIG.AutoBuyLucky.MaxInventory) or 9,
         },
         autoBuyLucky = {
             enabled = CONFIG.AutoBuyLucky.Enabled == true, price = tonumber(CONFIG.AutoBuyLucky.Price) or 75000,
-            triggerInventory = tonumber(CONFIG.AutoBuyLucky.TriggerInventory) or 9,
-            maxInventory = tonumber(CONFIG.AutoBuyLucky.MaxInventory) or 10,
+            triggerInventory = tonumber(CONFIG.AutoBuyLucky.TriggerInventory) or 0,
+            maxInventory = tonumber(CONFIG.AutoBuyLucky.MaxInventory) or 9,
             goalMoney = tonumber(CONFIG.AutoBuyLucky.GoalMoney) or 1000000,
             inProgress = S.buyInProgress == true, lastError = S.lastBuyError,
             statusText = Buyer and Buyer.statusText() or nil,
@@ -4487,7 +4499,7 @@ else
     setStatus("Нет fireproximityprompt: доступен только скан", "подбор не выполняется; собранных предметов нет")
 end
 refreshUi(true)
-print(string.format("[YBA-SCOUT v4.1] ready | travel=%s | sell=%s | pickupFeedback=%s | autoStart=%s | autoPlay=%s | autoSkip=%s | autoBuyLucky=%s | fireproximityprompt=%s | writefile=%s | UI=%s",
+print(string.format("[YBA-SCOUT v4.3] ready | travel=%s | sell=%s | pickupFeedback=%s | autoStart=%s | autoPlay=%s | autoSkip=%s | autoBuyLucky=%s | fireproximityprompt=%s | writefile=%s | UI=%s",
     tostring(CONFIG.TravelMode),
     tostring(CONFIG.Sell.Enabled),
     CONFIG.InventoryFeedback and "inventory" or (type(CONFIG.Feedback) == "function" and "custom" or "none"),
