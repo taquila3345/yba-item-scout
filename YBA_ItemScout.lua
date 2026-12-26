@@ -1,6 +1,6 @@
 --!nocheck
 --[[
-YBA Item Scout 3.8  |  один Luau-файл для Delta / MuMu (Android) / YBA (общий мир)
+YBA Item Scout 4.0  |  один Luau-файл для Delta / MuMu (Android) / YBA (общий мир)
 
 Назначение: консервативный сбор предметов, у которых в живом Workspace есть включённый
 ProximityPrompt (прямо в BasePart или внутри Model, как у предметов YBA). Скрипт НЕ является
@@ -168,6 +168,24 @@ local CONFIG = {
         RetryCooldown = 25.0,
         Debug = false,
     },
+    -- Автопокупка Lucky Arrow в обычном внутриигровом магазине YBA (ShopGui).
+    -- Живая структура 27.12.2026: HUD.Main.ToggleStore.MouseButton1Click открывает
+    -- ShopGui.Window; карточка → Action.MouseButton1Click → Confirm → Yes.
+    -- Цена на карточке и в окне подтверждения проверяется до нажатия Yes.
+    AutoBuyLucky = {
+        Enabled = true,
+        ItemName = "Lucky Arrow",
+        Price = 75000,            -- живая цена карточки: $75,000 за x1
+        TriggerInventory = 9,     -- покупать, когда в инвентаре уже 9 стрел (следующая — 10-я)
+        MaxInventory = 10,        -- живой лимит магазина: Amount "x/10"; при 10/10 покупки прекращаются
+        GoalMoney = 1000000,      -- после покупки (и до неё) копим до $1,000,000
+        CheckInterval = 0.40,     -- как часто перечитывать деньги/стрелы для статистики
+        OpenTimeout = 4.0,
+        ConfirmTimeout = 4.0,
+        ResultTimeout = 4.0,
+        RetryCooldown = 20.0,     -- пауза после неудачной попытки, фарм при этом продолжается
+        Debug = false,
+    },
     Patrol = {
         Enabled = true,
         RevisitDelay = 75.0,         -- не возвращаться в пройденную точку раньше (сек)
@@ -214,7 +232,7 @@ local CONFIG = {
         ScreenPoint = { 0.75, 0.888 }, -- доля viewport: (800, 533) при 1066×600; проверено на MuMu
     },
     -- UI: компактная тёмная панель слева сверху; X/Y подстраиваются под экран.
-    UI = { X = 12, Y = 74, Width = 356, Height = 254 },
+    UI = { X = 12, Y = 74, Width = 356, Height = 372 },
     Debug = false,
     WriteLog = true, LogFile = "YBA_ItemScout_last.log",
 }
@@ -288,7 +306,7 @@ end
 local API = { fire = nil, fireName = "fireproximityprompt", writefile = nil, firesignal = nil, vim = nil, autoResolved = false }
 -- Forward declarations: read-only inventory/money helpers are used by diagnostics
 -- and by the seller implemented below.
-local sellCountTools, sellReadMoney
+local sellCountTools, sellReadMoney, Buyer
 do
     local direct = nil
     if type(rawget) == "function" and type(getfenv) == "function" then
@@ -340,6 +358,7 @@ local C = {
     triggeredSignals = 0, sentTimes = {}, lastFailureAt = 0, level = 0,
     salesCompleted = 0, itemsSold = 0, moneyGained = 0, salesFailed = 0, saleTimes = {},
     inventoryConfirmed = 0,
+    luckyBought = 0, luckySpent = 0, luckyBuyFailures = 0,
 }
 local Clock = os.clock
 local function now() return Clock() end
@@ -917,6 +936,15 @@ local function diagnosticLog()
         .. " menuActive=" .. tostring(S.autoMenuActive) .. " menuAttempts=" .. tostring(S.autoMenuAttempts or 0)
         .. " attemptsTotal=" .. tostring(S.autoAttemptsTotal or 0)
         .. " lastAutoMethod=" .. tostring(S.autoLastMethod))
+    local accountNow = Buyer and Buyer.refresh(true) or nil
+    add("account money=" .. tostring(accountNow and accountNow.money) .. " luckyArrows=" .. tostring(accountNow and accountNow.lucky)
+        .. " mysteriousArrows=" .. tostring(accountNow and accountNow.mysterious)
+        .. " luckyBought=" .. tostring(C.luckyBought or 0) .. " luckySpent=" .. tostring(C.luckySpent or 0)
+        .. " luckyBuyFailures=" .. tostring(C.luckyBuyFailures or 0))
+    add("autoBuyLucky enabled=" .. tostring(CONFIG.AutoBuyLucky.Enabled) .. " price=" .. tostring(CONFIG.AutoBuyLucky.Price)
+        .. " triggerInventory=" .. tostring(CONFIG.AutoBuyLucky.TriggerInventory) .. " maxInventory=" .. tostring(CONFIG.AutoBuyLucky.MaxInventory)
+        .. " goal=" .. tostring(CONFIG.AutoBuyLucky.GoalMoney) .. " inProgress=" .. tostring(S.buyInProgress)
+        .. " lastError=" .. tostring(S.lastBuyError))
     local invParts = {}
     for itemName, _ in pairs(CONFIG.Sell.Caps) do invParts[#invParts + 1] = itemName .. "=" .. tostring(sellCountTools(itemName)) end
     table.sort(invParts)
@@ -2591,6 +2619,22 @@ local function workerCycle(gen)
         setStatus("Жду стабилизации персонажа", "после загрузки/респавна")
         return
     end
+    -- Автопокупка Lucky Arrow: дешёвая проверка по кэшу; реальное открытие
+    -- магазина происходит только когда выполнены все условия баланса и инвентаря.
+    if Buyer then
+        local okBuy, buyResult = xpcall(function() return Buyer.step(gen, world, S.charSerial) end, debug.traceback)
+        if not aliveGen(gen) then return end
+        if not okBuy then
+            C.errors += 1
+            C.luckyBuyFailures = (C.luckyBuyFailures or 0) + 1
+            S.buyCooldownUntil = now() + (tonumber(CONFIG.AutoBuyLucky.RetryCooldown) or 20)
+            S.lastBuyError = tostring(buyResult)
+            logLine("autobuy error: " .. tostring(buyResult))
+            setStatus("Ошибка автопокупки — продолжаю фарм", tostring(buyResult))
+        elseif buyResult == true then
+            return -- успешная покупка уже закрыла магазин; продолжаем обычный цикл
+        end
+    end
     if S.nextPickupAt and t < S.nextPickupAt then
         setStatus("Пауза после результата", fmt(S.nextPickupAt - t) .. " с")
         return
@@ -3428,6 +3472,360 @@ local function autoController(world)
 end
 
 -- ============================================================================
+-- 12c. АВТОПОКУПКА LUCKY ARROW + СТАТИСТИКА АККАУНТА (v4.0)
+-- Живая структура YBA v1.84 (MuMu, 27.12.2026):
+--   HUD.Main.ToggleStore.MouseButton1Click -> ShopGui.Window.Visible=true
+--   ShopGui.Window.Frame.Body.Grid.<card>.Card.Reward = "Lucky Arrow x1"
+--   card.Action.MouseButton1Click -> Confirm.Visible=true (другой товар/цена = отмена)
+--   Confirm.Yes.MouseButton1Click -> деньги уменьшаются на 75,000, Tool +1, карточка обновляется
+--   ShopGui.Window.Frame.Close.MouseButton1Click -> магазин закрыт.
+-- Покупка выполняется только при достаточно свежих и совпавших данных
+-- инвентаря/баланса; цена проверяется и на карточке, и в окне подтверждения.
+-- ============================================================================
+do
+    Buyer = {}
+    local Account = {
+        money = nil, lucky = 0, mysterious = 0, lastAt = -math.huge,
+        lastMoney = nil, lastLucky = nil, lastChangeAt = 0,
+    }
+    Buyer.Account = Account
+
+    local function cfg()
+        return CONFIG.AutoBuyLucky or {}
+    end
+    Buyer.cfg = cfg
+
+    local function formatInt(n)
+        n = math.floor((tonumber(n) or 0) + 0.5)
+        local sign = n < 0 and "-" or ""
+        local s = tostring(math.abs(n))
+        local out = ""
+        while #s > 3 do
+            out = " " .. s:sub(-3) .. out
+            s = s:sub(1, -4)
+        end
+        return sign .. s .. out
+    end
+    Buyer.formatMoney = formatInt
+    Buyer.formatInt = formatInt
+
+    local function plainText(s)
+        return (tostring(s or ""):gsub("<[^>]+>", ""))
+    end
+
+    local function digitsNumber(s)
+        local d = tostring(s or ""):gsub("[^%d]", "")
+        if d == "" then return nil end
+        return tonumber(d)
+    end
+
+    -- Чтение статистики аккаунта: только клиентские деньги/инвентарь, без вызовов
+    -- чужих remote. Троттлится, чтобы не нагружать кадры.
+    function Buyer.refresh(force)
+        local c = cfg()
+        local t = now()
+        local interval = math.max(0.1, tonumber(c.CheckInterval) or 0.4)
+        if not force and t - Account.lastAt < interval then return Account end
+        Account.lastAt = t
+        local money = sellReadMoney()
+        local lucky = sellCountTools(c.ItemName or "Lucky Arrow")
+        local mysterious = sellCountTools("Mysterious Arrow")
+        if money ~= Account.lastMoney or lucky ~= Account.lastLucky then Account.lastChangeAt = t end
+        Account.money, Account.lastMoney = money, money
+        Account.lucky, Account.lastLucky = lucky, lucky
+        Account.mysterious = mysterious
+        return Account
+    end
+
+    function Buyer.shouldBuy(money, arrows)
+        local c = cfg()
+        if c.Enabled ~= true then return false, "disabled" end
+        arrows = math.floor(tonumber(arrows) or 0)
+        local maxInv = math.max(1, math.floor(tonumber(c.MaxInventory) or 10))
+        local trigger = math.max(0, math.min(math.floor(tonumber(c.TriggerInventory) or 9), maxInv - 1))
+        local price = tonumber(c.Price) or 75000
+        if arrows >= maxInv then return false, "full" end
+        if arrows < trigger then return false, "need-arrows" end
+        if type(money) ~= "number" then return false, "money-unknown" end
+        if money < price then return false, "need-money" end
+        return true, "ready"
+    end
+
+    -- Текст строки автопокупки в карточке «Аккаунт».
+    function Buyer.statusText()
+        local c = cfg()
+        local A = Buyer.refresh(false)
+        local t = now()
+        if c.Enabled ~= true then return "Автопокупка выключена" end
+        if S.buyInProgress then return "Покупаю Lucky Arrow…" end
+        if S.buyNotice and t < (S.buyNoticeUntil or 0) then return tostring(S.buyNotice) end
+        if S.buyCooldownUntil and t < S.buyCooldownUntil then
+            return string.format("Покупка не удалась · повтор через %.0f с", math.max(1, math.ceil(S.buyCooldownUntil - t)))
+        end
+        local maxInv = math.max(1, math.floor(tonumber(c.MaxInventory) or 10))
+        local trigger = math.max(0, math.min(math.floor(tonumber(c.TriggerInventory) or 9), maxInv - 1))
+        local price = tonumber(c.Price) or 75000
+        local goal = tonumber(c.GoalMoney) or 1000000
+        local money = A.money
+        if A.lucky >= maxInv then
+            if money ~= nil and money >= goal then
+                return string.format("Цель $%s достигнута · стрелы %d/%d", formatInt(goal), A.lucky, maxInv)
+            end
+            return string.format("%s %d/%d · копим до $%s", (C.luckyBought or 0) > 0 and "Куплено!" or "Собрано",
+                A.lucky, maxInv, formatInt(goal))
+        end
+        if money == nil then return "Жду данные о балансе…" end
+        if A.lucky < trigger then
+            if money >= goal then
+                return string.format("Цель $%s есть · жду стрелы %d/%d", formatInt(goal), A.lucky, trigger)
+            elseif money >= price then
+                return string.format("Копим стрелы: %d/%d · $%s уже есть", A.lucky, trigger, formatInt(money))
+            end
+            return string.format("Копим: стрелы %d/%d · деньги $%s/$%s", A.lucky, trigger, formatInt(money), formatInt(price))
+        end
+        if money < price then
+            return string.format("%d/%d · до покупки не хватает $%s", A.lucky, maxInv, formatInt(price - money))
+        end
+        if not S.running then
+            return string.format("%d/%d и $%s есть · покупка по «Старт»", A.lucky, maxInv, formatInt(price))
+        end
+        return string.format("%d/%d и $%s есть · покупаю Lucky Arrow", A.lucky, maxInv, formatInt(price))
+    end
+
+    -- Принудительно закрыть только тот магазин, который открыли мы сами.
+    function Buyer.forceCloseShop(reason)
+        if not S.buyOwnsShop then return end
+        S.buyOwnsShop = false
+        S.buyInProgress = false
+        pcall(function()
+            local fs = API.firesignal
+            if type(fs) ~= "function" then return end
+            local pg = autoPlayerGui()
+            local shop = pg and pg:FindFirstChild("ShopGui")
+            local win = shop and shop:FindFirstChild("Window")
+            local frame = win and win:FindFirstChild("Frame")
+            if not frame then return end
+            local confirm = frame:FindFirstChild("Confirm")
+            if confirm and safeGet(confirm, "Visible") == true then
+                local no = confirm:FindFirstChild("No")
+                if no then pcall(fs, safeGet(no, "MouseButton1Click")) end
+            end
+            if safeGet(win, "Visible") == true then
+                local close = frame:FindFirstChild("Close")
+                if close then pcall(fs, safeGet(close, "MouseButton1Click")) end
+            end
+            logLine("autobuy cleanup close (" .. tostring(reason or "") .. ")")
+        end)
+    end
+
+    function Buyer._purchase(gen, world, serial)
+        local c = cfg()
+        local A = Buyer.refresh(true)
+        local ready = Buyer.shouldBuy(A.money, A.lucky)
+        if not ready then return false, "not-needed" end
+        local price = tonumber(c.Price) or 75000
+        local maxInv = math.max(1, math.floor(tonumber(c.MaxInventory) or 10))
+        local itemName = tostring(c.ItemName or "Lucky Arrow")
+        local itemLower = string.lower(itemName)
+        local pg = autoPlayerGui()
+        local shop = pg and pg:FindFirstChild("ShopGui")
+        local win = shop and shop:FindFirstChild("Window")
+        local frame = win and win:FindFirstChild("Frame")
+        local hud = pg and pg:FindFirstChild("HUD")
+        local mainHud = hud and hud:FindFirstChild("Main")
+        local toggleStore = mainHud and mainHud:FindFirstChild("ToggleStore")
+        if not (shop and win and frame and toggleStore) then return false, "ShopGui/ToggleStore не найдены" end
+        if sellDialogueScreen and sellDialogueScreen() then return false, "busy-dialogue" end
+        if safeGet(win, "Visible") == true then
+            S.buyNotice = "Магазин открыт вручную — жду закрытия"
+            S.buyNoticeUntil = now() + 2.0
+            return false, "shop-open"
+        end
+        autoResolveApis()
+        local fs = API.firesignal
+        if type(fs) ~= "function" then return false, "firesignal недоступен в executor" end
+
+        local function fire(obj, eventName)
+            if not obj then return false, "объект не найден" end
+            local sig = safeGet(obj, eventName or "MouseButton1Click")
+            if sig == nil then return false, "нет сигнала " .. tostring(eventName) end
+            local ok, err = pcall(fs, sig)
+            return ok == true, tostring(err or "")
+        end
+
+        local function waitFor(pred, timeout)
+            local untilT = now() + (tonumber(timeout) or 4.0)
+            while true do
+                if not aliveGen(gen) then return false, "stale" end
+                local okP, val = pcall(pred)
+                if okP and val then return true, val end
+                if now() >= untilT then return false, "timeout" end
+                task.wait(0.08)
+            end
+        end
+
+        local cleaned = false
+        local function cleanup()
+            if cleaned then return end
+            cleaned = true
+            if not S.buyOwnsShop then return end
+            pcall(function()
+                local confirm = frame:FindFirstChild("Confirm")
+                if confirm and safeGet(confirm, "Visible") == true then
+                    local no = confirm:FindFirstChild("No")
+                    if no then fire(no, "MouseButton1Click"); task.wait(0.12) end
+                end
+                if safeGet(win, "Visible") == true then
+                    local close = frame:FindFirstChild("Close")
+                    if close then fire(close, "MouseButton1Click"); task.wait(0.15) end
+                end
+            end)
+            S.buyOwnsShop = false
+        end
+
+        S.buyOwnsShop = true
+        S.buyNotice = nil
+        autoPrint(string.format("LUCKY BUY: условия выполнены (деньги $%s, стрелы %d/%d, цена $%s) — открываю магазин",
+            formatInt(A.money), A.lucky, maxInv, formatInt(price)))
+        setStatus("Покупка Lucky Arrow…", string.format("баланс $%s · стрелы %d/%d · открываю магазин", formatInt(A.money), A.lucky, maxInv))
+        local okOpen, openWhy = fire(toggleStore, "MouseButton1Click")
+        if not okOpen then cleanup(); return false, "открытие магазина: " .. tostring(openWhy) end
+        local okWin, winWhy = waitFor(function() return safeGet(win, "Visible") == true end, c.OpenTimeout)
+        if not okWin then cleanup(); return false, "магазин не открылся: " .. tostring(winWhy) end
+
+        local body = frame:FindFirstChild("Body")
+        local grid = body and body:FindFirstChild("Grid")
+        if not grid then cleanup(); return false, "в магазине нет Body.Grid" end
+        local card = nil
+        for _, ch in ipairs(childrenOf(grid)) do
+            if isA(ch, "GuiObject") and ch.Name ~= "CardTemplate" and safeGet(ch, "Visible") ~= false then
+                local reward = ch:FindFirstChild("Reward", true)
+                local rewardText = string.lower(tostring(safeGet(reward, "Text") or ""))
+                if string.find(rewardText, itemLower, 1, true) then card = ch; break end
+            end
+        end
+        if not card then cleanup(); return false, "карточка " .. itemName .. " не найдена в магазине" end
+        local action = card:FindFirstChild("Action", true)
+        if not action then cleanup(); return false, "у карточки нет кнопки Action" end
+        local actionLabel = action:FindFirstChild("TextLabel", true)
+        local shownPrice = digitsNumber(actionLabel and safeGet(actionLabel, "Text"))
+        if shownPrice ~= price then
+            cleanup()
+            return false, string.format("цена на карточке $%s ≠ ожидаемой $%s — покупка отменена", tostring(shownPrice), formatInt(price))
+        end
+        local okAction, whyAction = fire(action, "MouseButton1Click")
+        if not okAction then cleanup(); return false, "клик Action: " .. tostring(whyAction) end
+        local confirm = frame:FindFirstChild("Confirm")
+        local okConfirm, whyConfirm = waitFor(function() return confirm and safeGet(confirm, "Visible") == true end, c.ConfirmTimeout)
+        if not okConfirm then cleanup(); return false, "окно подтверждения не открылось: " .. tostring(whyConfirm) end
+        local display = plainText(safeGet(confirm:FindFirstChild("Display"), "Text"))
+        if not string.find(string.lower(display), itemLower, 1, true) then
+            cleanup(); return false, "в подтверждении другой товар: " .. display
+        end
+        local confirmPrice = digitsNumber(plainText(safeGet(confirm:FindFirstChild("Price"), "Text")))
+        if confirmPrice ~= price then
+            cleanup()
+            return false, string.format("цена в подтверждении %s ≠ %s — покупка отменена", tostring(confirmPrice), tostring(price))
+        end
+        if not aliveGen(gen) then cleanup(); return false, "stale" end
+        -- Повторная проверка непосредственно перед списанием денег.
+        A = Buyer.refresh(true)
+        if not Buyer.shouldBuy(A.money, A.lucky) then cleanup(); return false, "условия изменились до подтверждения" end
+        local moneyBefore, arrowsBefore = A.money, A.lucky
+        local yes = confirm:FindFirstChild("Yes")
+        if not yes then cleanup(); return false, "в подтверждении нет кнопки Yes" end
+        setStatus("Покупка Lucky Arrow…", string.format("подтверждаю $%s · стрелы %d/%d", formatInt(price), arrowsBefore, maxInv))
+        local okYes, whyYes = fire(yes, "MouseButton1Click")
+        if not okYes then cleanup(); return false, "клик Yes: " .. tostring(whyYes) end
+
+        -- После нажатия Yes платёж уже отправлен: доводим проверку результата до конца.
+        local untilT = now() + (tonumber(c.ResultTimeout) or 4.0)
+        local moneyAfter, arrowsAfter = nil, nil
+        local verified = false
+        while now() < untilT do
+            task.wait(0.12)
+            A = Buyer.refresh(true)
+            moneyAfter, arrowsAfter = A.money, A.lucky
+            if moneyAfter ~= nil and moneyAfter <= moneyBefore - price and arrowsAfter >= arrowsBefore + 1 then
+                verified = true; break
+            end
+        end
+        cleanup()
+        if verified then
+            local spent = moneyBefore - moneyAfter
+            C.luckyBought = (C.luckyBought or 0) + 1
+            C.luckySpent = (C.luckySpent or 0) + spent
+            S.buyNotice = string.format("Куплено! +1 Lucky Arrow · %d/%d", arrowsAfter, maxInv)
+            S.buyNoticeUntil = now() + 12.0
+            S.buyNotice = S.buyNotice .. string.format(" · копим до $%s", formatInt(tonumber(c.GoalMoney) or 1000000))
+            S.buyCooldownUntil = nil
+            S.lastBuyError = nil
+            logLine(string.format("LUCKY BUY OK item=%s money=%d->%d spent=%d arrows=%d->%d goal=%d",
+                itemName, moneyBefore, moneyAfter, spent, arrowsBefore, arrowsAfter, tonumber(c.GoalMoney) or 1000000))
+            autoPrint(string.format("LUCKY BUY OK: $%s → $%s (списано $%s), стрелы %d → %d; дальше копим до $%s",
+                formatInt(moneyBefore), formatInt(moneyAfter), formatInt(spent), arrowsBefore, arrowsAfter, formatInt(tonumber(c.GoalMoney) or 1000000)))
+            setStatus(string.format("Куплен Lucky Arrow! Теперь %d/%d", arrowsAfter, maxInv),
+                string.format("−$%s · баланс $%s · копим до $%s", formatInt(spent), formatInt(moneyAfter), formatInt(tonumber(c.GoalMoney) or 1000000)))
+            return true, "ok"
+        end
+        return false, string.format("покупка не подтверждена: деньги $%s→$%s, стрелы %d→%d",
+            formatInt(moneyBefore), moneyAfter ~= nil and formatInt(moneyAfter) or "?", arrowsBefore, arrowsAfter or arrowsBefore)
+    end
+
+    function Buyer.step(gen, world, serial)
+        local c = cfg()
+        local A = Buyer.refresh(false)
+        local ready, why = Buyer.shouldBuy(A.money, A.lucky)
+        if not ready then return false, why end
+        local t = now()
+        if S.buyCooldownUntil and t < S.buyCooldownUntil then return false, "cooldown" end
+        if S.buyInProgress then return false, "busy" end
+        autoResolveApis()
+        if type(API.firesignal) ~= "function" then
+            C.luckyBuyFailures = (C.luckyBuyFailures or 0) + 1
+            S.lastBuyError = "firesignal недоступен в executor"
+            S.buyCooldownUntil = t + math.max(30, (tonumber(c.RetryCooldown) or 20) * 3)
+            autoPrint("автопокупка недоступна: firesignal=" .. type(API.firesignal) .. " (нужен Delta/executor с firesignal)")
+            return false, "no-firesignal"
+        end
+        S.buyInProgress = true
+        S.buyAttempts = (S.buyAttempts or 0) + 1
+        local okCall, res, reason = xpcall(function() return Buyer._purchase(gen, world, serial) end, debug.traceback)
+        if not okCall then
+            Buyer.forceCloseShop("exception")
+        end
+        S.buyInProgress = false
+        if not okCall then
+            C.luckyBuyFailures = (C.luckyBuyFailures or 0) + 1
+            S.lastBuyError = tostring(res)
+            S.buyCooldownUntil = now() + (tonumber(c.RetryCooldown) or 20)
+            logLine("autobuy exception: " .. tostring(res))
+            autoPrint("ошибка автопокупки: " .. tostring(res))
+            setStatus("Ошибка автопокупки — продолжаю фарм", tostring(res))
+            return false, "error"
+        end
+        if res == true then return true, "ok" end
+        reason = tostring(reason or "unknown")
+        if reason == "stale" or reason == "shop-open" or reason == "busy-dialogue" or reason == "not-needed" then
+            return false, reason
+        end
+        C.luckyBuyFailures = (C.luckyBuyFailures or 0) + 1
+        S.lastBuyError = reason
+        S.buyCooldownUntil = now() + (tonumber(c.RetryCooldown) or 20)
+        logLine("autobuy FAIL: " .. reason)
+        autoPrint("LUCKY BUY FAIL: " .. reason)
+        setStatus("Lucky Arrow пока не куплен — продолжаю фарм", reason)
+        return false, reason
+    end
+
+    -- Публичный запрос покупки для ручной проверки/диагностики (те же условия и подтверждения).
+    function Buyer.TryNow()
+        if not S.running or S.buyInProgress then return false, "busy-or-not-running" end
+        return Buyer.step(S.generation, nil, S.charSerial)
+    end
+end
+
+-- ============================================================================
 -- 13. КОМПАКТНАЯ ПАНЕЛЬ. Не перехватывает геймплейный ввод и не закрывает меню игры.
 -- ============================================================================
 local function uiGeometry()
@@ -3463,6 +3861,32 @@ local function refreshUi(force)
         ui.unknownValue.TextColor3 = (C.unknown or 0) > 0 and ui.colors.warn or ui.colors.text
         ui.rateValue.TextColor3 = degradation > 0 and ui.colors.warn or ui.colors.good
         ui.meta.Text = string.format("Игнор %d  ·  Потери %d  ·  Попыток %d", C.ignored, C.visibilityLost, C.attempts)
+        -- Аккаунт: деньги и стрелы читаются из клиентского HUD/инвентаря.
+        local A = Buyer.refresh(false)
+        local acctCfg = CONFIG.AutoBuyLucky or {}
+        local goal = math.max(1, tonumber(acctCfg.GoalMoney) or 1000000)
+        local maxLucky = math.max(1, tonumber(acctCfg.MaxInventory) or 10)
+        local money = A.money
+        if type(money) == "number" then
+            ui.accountMoney.Text = Buyer.formatMoney(money) .. " $"
+            ui.accountMoney.TextColor3 = money >= goal and ui.colors.good or ui.colors.text
+            local ratio = math.max(0, math.min(1, money / goal))
+            ui.accountProgressFill.Size = UDim2.new(ratio, 0, 1, 0)
+            ui.accountPercent.Text = string.format("%d%% к цели", math.max(0, math.floor(money / goal * 100 + 0.5)))
+            ui.accountPercent.TextColor3 = money >= goal and ui.colors.good or ui.colors.muted
+        else
+            ui.accountMoney.Text = "— $"
+            ui.accountMoney.TextColor3 = ui.colors.muted
+            ui.accountProgressFill.Size = UDim2.new(0, 0, 1, 0)
+            ui.accountPercent.Text = "баланс ещё не виден"
+            ui.accountPercent.TextColor3 = ui.colors.dim
+        end
+        ui.accountLucky.Text = string.format("%d / %d", A.lucky or 0, maxLucky)
+        ui.accountMysterious.Text = string.format("%d / 25", A.mysterious or 0)
+        ui.accountLucky.TextColor3 = (A.lucky or 0) >= maxLucky and ui.colors.warn or ui.colors.accentSoft
+        ui.accountStatus.Text = Buyer.statusText()
+        ui.accountStatus.TextColor3 = (S.buyInProgress or (S.buyNoticeUntil and now() < S.buyNoticeUntil)
+            or (S.buyCooldownUntil and now() < S.buyCooldownUntil)) and ui.colors.accentSoft or ui.colors.muted
         ui.status.Text = tostring(S.shortStatus or "Готов")
         local detail = S.detailStatus
         if detail == nil or detail == "" then
@@ -3483,7 +3907,7 @@ local function refreshUi(force)
 end
 
 local function createUi()
-    local success, result = pcall(function()
+    local success, result = xpcall(function()
         local Color = Color3.fromRGB
         -- Тёмная тема «полночь + фиолетовый акцент»: глубокий графит, мягкие
         -- карточки, тонкие контуры, один яркий primary-акцент.
@@ -3591,7 +4015,7 @@ local function createUi()
         round(versionPill, 9)
         outline(versionPill, theme.stroke, 1, 0.25)
         make("TextLabel", {
-            Name = "Version", BackgroundTransparency = 1, Text = "v3.8", TextColor3 = theme.accentSoft,
+            Name = "Version", BackgroundTransparency = 1, Text = "v4.0", TextColor3 = theme.accentSoft,
             Font = medium, TextSize = math.max(8, math.floor(10 * scale)),
             TextXAlignment = Enum.TextXAlignment.Center, TextYAlignment = Enum.TextYAlignment.Center,
             Size = UDim2.new(1, 0, 1, 0), ZIndex = 4,
@@ -3663,6 +4087,85 @@ local function createUi()
             TextTruncate = Enum.TextTruncate.AtEnd, Size = UDim2.new(1, -24, 0, 13),
             Position = UDim2.new(0, 12, 0, 156), ZIndex = 3,
         }, panel)
+        -- Карточка «Аккаунт»: реальные деньги и стрелы из HUD/инвентаря + автопокупка.
+        local accountCard = make("Frame", {
+            Name = "AccountCard", BackgroundColor3 = theme.card, BorderSizePixel = 0,
+            Size = UDim2.new(1, -24, 0, 108), Position = UDim2.new(0, 12, 0, 174),
+            ClipsDescendants = true, ZIndex = 3,
+        }, panel)
+        round(accountCard, 12)
+        outline(accountCard, theme.stroke, 1, 0.15)
+        make("TextLabel", {
+            Name = "AccountTitle", BackgroundTransparency = 1, Text = "АККАУНТ",
+            TextColor3 = theme.accentSoft, Font = bold, TextSize = math.max(7, math.floor(9.5 * scale)),
+            TextXAlignment = Enum.TextXAlignment.Left, TextYAlignment = Enum.TextYAlignment.Center,
+            Size = UDim2.new(0, 120, 0, 12), Position = UDim2.new(0, 12, 0, 8), ZIndex = 4,
+        }, accountCard)
+        local accountGoal = make("TextLabel", {
+            Name = "AccountGoal", BackgroundTransparency = 1,
+            Text = "ЦЕЛЬ  $" .. Buyer.formatInt(tonumber(CONFIG.AutoBuyLucky.GoalMoney) or 1000000),
+            TextColor3 = theme.muted, Font = medium, TextSize = math.max(7, math.floor(9 * scale)),
+            TextXAlignment = Enum.TextXAlignment.Right, TextYAlignment = Enum.TextYAlignment.Center,
+            Size = UDim2.new(0, 200, 0, 12), Position = UDim2.new(1, -210, 0, 8), ZIndex = 4,
+        }, accountCard)
+        local accountMoney = make("TextLabel", {
+            Name = "AccountMoney", BackgroundTransparency = 1, Text = "— $",
+            TextColor3 = theme.text, Font = bold, TextSize = math.max(14, math.floor(20 * scale)),
+            TextXAlignment = Enum.TextXAlignment.Left, TextYAlignment = Enum.TextYAlignment.Center,
+            TextTruncate = Enum.TextTruncate.AtEnd, Size = UDim2.new(0, 205, 0, 27),
+            Position = UDim2.new(0, 12, 0, 20), ZIndex = 4,
+        }, accountCard)
+        local accountPercent = make("TextLabel", {
+            Name = "AccountPercent", BackgroundTransparency = 1, Text = "—",
+            TextColor3 = theme.muted, Font = medium, TextSize = math.max(8, math.floor(10 * scale)),
+            TextXAlignment = Enum.TextXAlignment.Right, TextYAlignment = Enum.TextYAlignment.Center,
+            Size = UDim2.new(0, 132, 0, 18), Position = UDim2.new(1, -144, 0, 25), ZIndex = 4,
+        }, accountCard)
+        local accountTrack = make("Frame", {
+            Name = "AccountProgressTrack", BackgroundColor3 = theme.bg, BorderSizePixel = 0,
+            Size = UDim2.new(0, 308, 0, 4), Position = UDim2.new(0, 12, 0, 51), ZIndex = 4,
+        }, accountCard)
+        round(accountTrack, 2)
+        local accountProgressFill = make("Frame", {
+            Name = "AccountProgressFill", BackgroundColor3 = theme.accent, BorderSizePixel = 0,
+            Size = UDim2.new(0, 0, 1, 0), Position = UDim2.new(0, 0, 0, 0), ZIndex = 5,
+        }, accountTrack)
+        round(accountProgressFill, 2)
+        make("TextLabel", {
+            Name = "LuckyCaption", BackgroundTransparency = 1, Text = "LUCKY ARROWS",
+            TextColor3 = theme.muted, Font = medium, TextSize = math.max(7, math.floor(9 * scale)),
+            TextXAlignment = Enum.TextXAlignment.Left, TextYAlignment = Enum.TextYAlignment.Center,
+            Size = UDim2.new(0, 150, 0, 11), Position = UDim2.new(0, 12, 0, 61), ZIndex = 4,
+        }, accountCard)
+        local accountLucky = make("TextLabel", {
+            Name = "AccountLucky", BackgroundTransparency = 1, Text = "0 / 10",
+            TextColor3 = theme.accentSoft, Font = bold, TextSize = math.max(11, math.floor(15 * scale)),
+            TextXAlignment = Enum.TextXAlignment.Left, TextYAlignment = Enum.TextYAlignment.Center,
+            Size = UDim2.new(0, 150, 0, 19), Position = UDim2.new(0, 12, 0, 72), ZIndex = 4,
+        }, accountCard)
+        local accountDivider = make("Frame", {
+            Name = "AccountDivider", BackgroundColor3 = theme.strokeSoft, BackgroundTransparency = 0.25,
+            BorderSizePixel = 0, Size = UDim2.new(0, 1, 0, 29), Position = UDim2.new(0, 164, 0, 61), ZIndex = 4,
+        }, accountCard)
+        make("TextLabel", {
+            Name = "MysteriousCaption", BackgroundTransparency = 1, Text = "MYSTERIOUS ARROWS",
+            TextColor3 = theme.muted, Font = medium, TextSize = math.max(7, math.floor(9 * scale)),
+            TextXAlignment = Enum.TextXAlignment.Left, TextYAlignment = Enum.TextYAlignment.Center,
+            Size = UDim2.new(0, 155, 0, 11), Position = UDim2.new(0, 172, 0, 61), ZIndex = 4,
+        }, accountCard)
+        local accountMysterious = make("TextLabel", {
+            Name = "AccountMysterious", BackgroundTransparency = 1, Text = "0 / 25",
+            TextColor3 = theme.text, Font = bold, TextSize = math.max(11, math.floor(15 * scale)),
+            TextXAlignment = Enum.TextXAlignment.Left, TextYAlignment = Enum.TextYAlignment.Center,
+            Size = UDim2.new(0, 150, 0, 19), Position = UDim2.new(0, 172, 0, 72), ZIndex = 4,
+        }, accountCard)
+        local accountStatus = make("TextLabel", {
+            Name = "AccountStatus", BackgroundTransparency = 1, Text = "Жду данные о балансе…",
+            TextColor3 = theme.muted, Font = font, TextSize = math.max(7, math.floor(9.5 * scale)),
+            TextXAlignment = Enum.TextXAlignment.Left, TextYAlignment = Enum.TextYAlignment.Center,
+            TextTruncate = Enum.TextTruncate.AtEnd, Size = UDim2.new(1, -24, 0, 13),
+            Position = UDim2.new(0, 12, 0, 93), ZIndex = 4,
+        }, accountCard)
         local function button(name, text, bx, by, bw, bh, bg, fg, radius, sizePx, fontObj, strokeColor, strokeAlpha)
             local b = make("TextButton", {
                 Name = name, Text = text, TextColor3 = fg, Font = fontObj or bold,
@@ -3674,19 +4177,22 @@ local function createUi()
             if strokeColor then outline(b, strokeColor, 1, strokeAlpha or 0) end
             return b
         end
-        local startBtn = button("Start", "Старт", 12, 176, 120, 36, theme.accentDeep, theme.text, 11, 15, bold, theme.accent, 0.2)
-        local pauseBtn = button("Pause", "Пауза", 138, 176, 98, 36, theme.card2, Color(236, 230, 252), 11, 13, medium, theme.stroke, 0)
-        local stopBtn = button("Stop", "Стоп", 242, 176, 102, 36, Color(63, 35, 52), theme.danger, 11, 13, medium, Color(108, 59, 80), 0)
-        local repeatBtn = button("Repeat", "Повтор вручную", 12, 218, 176, 26, theme.card, theme.accentSoft, 8, 11.5, medium, theme.stroke, 0.1)
-        local diagBtn = button("Diagnose", "Диагностика", 194, 218, 150, 26, theme.card, theme.accentSoft, 8, 11.5, medium, theme.stroke, 0.1)
+        local startBtn = button("Start", "Старт", 12, 294, 120, 36, theme.accentDeep, theme.text, 11, 15, bold, theme.accent, 0.2)
+        local pauseBtn = button("Pause", "Пауза", 138, 294, 98, 36, theme.card2, Color(236, 230, 252), 11, 13, medium, theme.stroke, 0)
+        local stopBtn = button("Stop", "Стоп", 242, 294, 102, 36, Color(63, 35, 52), theme.danger, 11, 13, medium, Color(108, 59, 80), 0)
+        local repeatBtn = button("Repeat", "Повтор вручную", 12, 336, 176, 26, theme.card, theme.accentSoft, 8, 11.5, medium, theme.stroke, 0.1)
+        local diagBtn = button("Diagnose", "Диагностика", 194, 336, 150, 26, theme.card, theme.accentSoft, 8, 11.5, medium, theme.stroke, 0.1)
         S.ui = {
             screen = screen, frame = panel, colors = theme, status = status, detail = detail,
             confirmedValue = confirmedValue, sentValue = sentValue, unknownValue = unknownValue, rateValue = rateValue,
             meta = meta, hint = hint, start = startBtn, pause = pauseBtn, stop = stopBtn,
             repeatBtn = repeatBtn, diag = diagBtn,
+            accountCard = accountCard, accountMoney = accountMoney, accountPercent = accountPercent,
+            accountProgressFill = accountProgressFill, accountLucky = accountLucky,
+            accountMysterious = accountMysterious, accountStatus = accountStatus,
         }
         return true
-    end)
+    end, debug.traceback)
     if not success then
         logLine("UI unavailable: " .. tostring(result))
         print("[YBA-SCOUT] Панель не создана: " .. tostring(result) .. ". Логика продолжает работать через API.")
@@ -3745,7 +4251,7 @@ function saveLog()
     if not CONFIG.WriteLog or type(API.writefile) ~= "function" then return false end
     local ok = pcall(function()
         local lines = {
-            "=== YBA Item Scout 3.8 — журнал последнего запуска ===",
+            "=== YBA Item Scout 4.0 — журнал последнего запуска ===",
             "confirmed считается ТОЛЬКО по проверенной функции CONFIG.Feedback.",
             "Исчезновение модели после fireproximityprompt — unknown, не собранный предмет.",
             string.format("confirmed=%d sent=%d attempts=%d ignored=%d unknown=%d lostVisibility=%d errors=%d",
@@ -3792,6 +4298,7 @@ local function tickHeartbeat(dt)
         autoController(world)
         maintenance(world)
         recountEligible()
+        if Buyer then Buyer.refresh(false) end
         refreshUi(false)
     end, debug.traceback)
     if not ok then
@@ -3885,12 +4392,14 @@ Exported.Start = startWorker
 Exported.Pause = pauseWorker
 Exported.Stop = stopWorker
 Exported.RepeatPickup = requestRepeat
+Exported.TryBuyLucky = function() return Buyer.TryNow() end
 Exported.Diagnose = runDiagnose
 Exported.Rescan = rescan
 Exported.Destroy = destroy
 Exported.SaveLog = saveLog
 Exported.GetState = function()
     local world = readWorld()
+    local account = Buyer and Buyer.refresh(false) or nil
     return {
         running = S.running, paused = S.paused == true, generation = S.generation,
         status = S.shortStatus, detail = S.detailStatus,
@@ -3910,13 +4419,29 @@ Exported.GetState = function()
             autoMenuActive = S.autoMenuActive == true, autoMenuAttempts = S.autoMenuAttempts or 0,
             autoAttemptsTotal = S.autoAttemptsTotal or 0,
             autoExhausted = S.autoExhausted == true, autoLastMethod = S.autoLastMethod,
+            luckyBought = C.luckyBought or 0, luckySpent = C.luckySpent or 0,
+            luckyBuyFailures = C.luckyBuyFailures or 0,
+        },
+        account = {
+            money = account and account.money or nil, luckyArrows = account and account.lucky or 0,
+            mysteriousArrows = account and account.mysterious or 0,
+            goalMoney = tonumber(CONFIG.AutoBuyLucky.GoalMoney) or 1000000,
+            luckyMax = tonumber(CONFIG.AutoBuyLucky.MaxInventory) or 10,
+        },
+        autoBuyLucky = {
+            enabled = CONFIG.AutoBuyLucky.Enabled == true, price = tonumber(CONFIG.AutoBuyLucky.Price) or 75000,
+            triggerInventory = tonumber(CONFIG.AutoBuyLucky.TriggerInventory) or 9,
+            maxInventory = tonumber(CONFIG.AutoBuyLucky.MaxInventory) or 10,
+            goalMoney = tonumber(CONFIG.AutoBuyLucky.GoalMoney) or 1000000,
+            inProgress = S.buyInProgress == true, lastError = S.lastBuyError,
+            statusText = Buyer and Buyer.statusText() or nil,
         },
         apiAvailable = type(API.fire) == "function",
         targets = describeTargets(world),
         logs = S.logs,
     }
 end
-Exported._debug = { S = S, C = C, Rate = Rate, MoveBudget = MoveBudget, API = API, Config = CONFIG, pathMatches = pathMatches }
+Exported._debug = { S = S, C = C, Rate = Rate, MoveBudget = MoveBudget, API = API, Config = CONFIG, pathMatches = pathMatches, Buyer = Buyer }
 
 if ENV then
     ENV.YbaItemScout = Exported
@@ -3953,10 +4478,11 @@ else
     setStatus("Нет fireproximityprompt: доступен только скан", "подбор не выполняется; собранных предметов нет")
 end
 refreshUi(true)
-print(string.format("[YBA-SCOUT v3.8] ready | travel=%s | sell=%s | pickupFeedback=%s | autoStart=%s | autoPlay=%s | autoSkip=%s | fireproximityprompt=%s | writefile=%s | UI=%s",
+print(string.format("[YBA-SCOUT v4.0] ready | travel=%s | sell=%s | pickupFeedback=%s | autoStart=%s | autoPlay=%s | autoSkip=%s | autoBuyLucky=%s | fireproximityprompt=%s | writefile=%s | UI=%s",
     tostring(CONFIG.TravelMode),
     tostring(CONFIG.Sell.Enabled),
     CONFIG.InventoryFeedback and "inventory" or (type(CONFIG.Feedback) == "function" and "custom" or "none"),
     tostring(CONFIG.AutoStart.Enabled), tostring(CONFIG.AutoPlay.Enabled), tostring(CONFIG.AutoSkip.Enabled),
+    tostring(CONFIG.AutoBuyLucky.Enabled),
     tostring(API.fire ~= nil), tostring(API.writefile ~= nil), tostring(S.ui ~= nil)))
 -- Конец файла. Внешние зависимости и loadstring не используются.
