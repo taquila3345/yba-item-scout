@@ -1,6 +1,6 @@
 --!nocheck
 --[[
-YBA Item Scout 4.0  |  один Luau-файл для Delta / MuMu (Android) / YBA (общий мир)
+YBA Item Scout 4.1  |  один Luau-файл для Delta / MuMu (Android) / YBA (общий мир)
 
 Назначение: консервативный сбор предметов, у которых в живом Workspace есть включённый
 ProximityPrompt (прямо в BasePart или внутри Model, как у предметов YBA). Скрипт НЕ является
@@ -176,7 +176,7 @@ local CONFIG = {
         Enabled = true,
         ItemName = "Lucky Arrow",
         Price = 75000,            -- живая цена карточки: $75,000 за x1
-        TriggerInventory = 9,     -- покупать, когда в инвентаре уже 9 стрел (следующая — 10-я)
+        TriggerInventory = 0,     -- 0 = покупать при любой нехватке до 10, как только есть $75,000; 9 = только 10-ю
         MaxInventory = 10,        -- живой лимит магазина: Amount "x/10"; при 10/10 покупки прекращаются
         GoalMoney = 1000000,      -- после покупки (и до неё) копим до $1,000,000
         CheckInterval = 0.40,     -- как часто перечитывать деньги/стрелы для статистики
@@ -3755,17 +3755,26 @@ do
             local spent = moneyBefore - moneyAfter
             C.luckyBought = (C.luckyBought or 0) + 1
             C.luckySpent = (C.luckySpent or 0) + spent
-            S.buyNotice = string.format("Куплено! +1 Lucky Arrow · %d/%d", arrowsAfter, maxInv)
+            local goal = tonumber(c.GoalMoney) or 1000000
+            if arrowsAfter < maxInv and moneyAfter >= price and Buyer.shouldBuy(moneyAfter, arrowsAfter) then
+                S.buyNotice = string.format("Куплено! +1 Lucky Arrow · %d/%d · покупаю ещё", arrowsAfter, maxInv)
+            else
+                S.buyNotice = string.format("Куплено! +1 Lucky Arrow · %d/%d · копим до $%s", arrowsAfter, maxInv, formatInt(goal))
+            end
             S.buyNoticeUntil = now() + 12.0
-            S.buyNotice = S.buyNotice .. string.format(" · копим до $%s", formatInt(tonumber(c.GoalMoney) or 1000000))
             S.buyCooldownUntil = nil
             S.lastBuyError = nil
             logLine(string.format("LUCKY BUY OK item=%s money=%d->%d spent=%d arrows=%d->%d goal=%d",
                 itemName, moneyBefore, moneyAfter, spent, arrowsBefore, arrowsAfter, tonumber(c.GoalMoney) or 1000000))
             autoPrint(string.format("LUCKY BUY OK: $%s → $%s (списано $%s), стрелы %d → %d; дальше копим до $%s",
                 formatInt(moneyBefore), formatInt(moneyAfter), formatInt(spent), arrowsBefore, arrowsAfter, formatInt(tonumber(c.GoalMoney) or 1000000)))
-            setStatus(string.format("Куплен Lucky Arrow! Теперь %d/%d", arrowsAfter, maxInv),
-                string.format("−$%s · баланс $%s · копим до $%s", formatInt(spent), formatInt(moneyAfter), formatInt(tonumber(c.GoalMoney) or 1000000)))
+            if arrowsAfter < maxInv and moneyAfter >= price and Buyer.shouldBuy(moneyAfter, arrowsAfter) then
+                setStatus(string.format("Куплен Lucky Arrow! Теперь %d/%d", arrowsAfter, maxInv),
+                    string.format("−$%s · баланс $%s · покупаю следующую…", formatInt(spent), formatInt(moneyAfter)))
+            else
+                setStatus(string.format("Куплен Lucky Arrow! Теперь %d/%d", arrowsAfter, maxInv),
+                    string.format("−$%s · баланс $%s · копим до $%s", formatInt(spent), formatInt(moneyAfter), formatInt(goal)))
+            end
             return true, "ok"
         end
         return false, string.format("покупка не подтверждена: деньги $%s→$%s, стрелы %d→%d",
@@ -4015,7 +4024,7 @@ local function createUi()
         round(versionPill, 9)
         outline(versionPill, theme.stroke, 1, 0.25)
         make("TextLabel", {
-            Name = "Version", BackgroundTransparency = 1, Text = "v4.0", TextColor3 = theme.accentSoft,
+            Name = "Version", BackgroundTransparency = 1, Text = "v4.1", TextColor3 = theme.accentSoft,
             Font = medium, TextSize = math.max(8, math.floor(10 * scale)),
             TextXAlignment = Enum.TextXAlignment.Center, TextYAlignment = Enum.TextYAlignment.Center,
             Size = UDim2.new(1, 0, 1, 0), ZIndex = 4,
@@ -4251,7 +4260,7 @@ function saveLog()
     if not CONFIG.WriteLog or type(API.writefile) ~= "function" then return false end
     local ok = pcall(function()
         local lines = {
-            "=== YBA Item Scout 4.0 — журнал последнего запуска ===",
+            "=== YBA Item Scout 4.1 — журнал последнего запуска ===",
             "confirmed считается ТОЛЬКО по проверенной функции CONFIG.Feedback.",
             "Исчезновение модели после fireproximityprompt — unknown, не собранный предмет.",
             string.format("confirmed=%d sent=%d attempts=%d ignored=%d unknown=%d lostVisibility=%d errors=%d",
@@ -4478,7 +4487,7 @@ else
     setStatus("Нет fireproximityprompt: доступен только скан", "подбор не выполняется; собранных предметов нет")
 end
 refreshUi(true)
-print(string.format("[YBA-SCOUT v4.0] ready | travel=%s | sell=%s | pickupFeedback=%s | autoStart=%s | autoPlay=%s | autoSkip=%s | autoBuyLucky=%s | fireproximityprompt=%s | writefile=%s | UI=%s",
+print(string.format("[YBA-SCOUT v4.1] ready | travel=%s | sell=%s | pickupFeedback=%s | autoStart=%s | autoPlay=%s | autoSkip=%s | autoBuyLucky=%s | fireproximityprompt=%s | writefile=%s | UI=%s",
     tostring(CONFIG.TravelMode),
     tostring(CONFIG.Sell.Enabled),
     CONFIG.InventoryFeedback and "inventory" or (type(CONFIG.Feedback) == "function" and "custom" or "none"),
