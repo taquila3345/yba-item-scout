@@ -1,6 +1,6 @@
 --!nocheck
 --[[
-YBA Item Scout 4.3  |  один Luau-файл для Delta / MuMu (Android) / YBA (общий мир)
+YBA Item Scout 4.6  |  один Luau-файл для Delta / MuMu (Android) / YBA (общий мир)
 
 Назначение: консервативный сбор предметов, у которых в живом Workspace есть включённый
 ProximityPrompt (прямо в BasePart или внутри Model, как у предметов YBA). Скрипт НЕ является
@@ -63,6 +63,21 @@ local CONFIG = {
         RateWindow = 60.0,
         MaxSettleRetry = 3,       -- повтор мельче/выше при откате/провале, как в work
         Debug = false,
+    },
+    -- v4.6: умная маршрутизация БЕЗ изменения частоты запросов, удержания и скорости полёта.
+    -- 1) До телепорта отсеиваем цель, если пол под ней оказывается сильно выше/ниже
+    --    самой точки prompt: это крыша/этаж, куда герой приземлится мимо предмета.
+    -- 2) После телепорта проверяем фактическую достижимость prompt с места посадки,
+    --    а не только расстояние до точки назначения. Если сервер откатил/задержал
+    --    персонажа далеко от предмета, запоминаем это место как плохую площадку.
+    -- 3) Новые предметы в уже отмеченной плохой площадке пропускаются на время
+    --    cooldown, поэтому не тратят телепорты и время на повторные холостые рейсы.
+    Routing = {
+        Enabled = true,
+        BadSpotGrid = 3.0,             -- studs: округление координат площадки до сетки
+        BadSpotCooldown = 300.0,       -- сек: первый карантин проблемной площадки
+        BadSpotMaxCooldown = 1800.0,   -- сек: предел роста при повторных промахах
+        MaxLandingVerticalGap = 6.0,   -- studs: допустимая разница между Y посадки и Y предмета
     },
     -- Как отличать предметы от декора. Активный prompt может лежать непосредственно
     -- в BasePart либо в Model/Folder внутри Model (якорь — PrimaryPart/крупнейшая часть).
@@ -953,6 +968,17 @@ local function diagnosticLog()
     add("fireproximityprompt=" .. tostring(type(API.fire) == "function"))
     add("indexVisited=" .. tostring(S.indexVisited) .. " indexDone=" .. tostring(S.indexDone)
         .. " spatialFailed=" .. tostring(S.spatialFailed == true))
+    do
+        local activeBad, knownBad = 0, 0
+        for _, entry in pairs(S.badSpots or {}) do
+            knownBad += 1
+            if now() < (tonumber(entry.untilT) or 0) then activeBad += 1 end
+        end
+        add("routing smartEnabled=" .. tostring(CONFIG.Routing and CONFIG.Routing.Enabled == true)
+            .. " activeBadSpots=" .. tostring(activeBad) .. " knownBadSpots=" .. tostring(knownBad)
+            .. " marked=" .. tostring(C.badSpotsMarked or 0) .. " preflightRejected=" .. tostring(C.routeRejected or 0)
+            .. " arrivalMisses=" .. tostring(C.teleportMisses or 0) .. " routesAvoided=" .. tostring(C.routesAvoided or 0))
+    end
     if world then
         add("world=ready playerPos=" .. tostring(world.position) .. " walkSpeed=" .. tostring(world.rawWalkSpeed)
             .. " state=" .. tostring(world.stateName) .. " characterInWorkspace=" .. tostring(S.characterInWorkspace == true)
@@ -1211,6 +1237,64 @@ local function flightStillOurs(gen, hold, character, serial)
     return parentOf(hrp) ~= nil and descOf(hrp, Workspace)
 end
 
+-- v4.6: память о площадках, куда телепорт физически не доставляет.
+-- Это только клиентская эвристика выбора цели: никаких новых запросов к серверу,
+-- никакого изменения скорости полёта/удержания и никаких обходов ограничений.
+local Routing = {}
+function Routing.spotKey(pos)
+    local cell = math.max(1.0, tonumber(CONFIG.Routing.BadSpotGrid) or 3.0)
+    return string.format("%d:%d:%d",
+        math.floor(pos.X / cell + 0.5),
+        math.floor(pos.Y / cell + 0.5),
+        math.floor(pos.Z / cell + 0.5))
+end
+function Routing.isBad(rec, t)
+    if not CONFIG.Routing.Enabled or rec == nil or rec.isPatrol or not vector(rec.pos) then return false, nil end
+    S.badSpots = S.badSpots or {}
+    local entry = S.badSpots[Routing.spotKey(rec.pos)]
+    if entry and (t or now()) < entry.untilT then return true, entry end
+    return false, entry
+end
+function Routing.markBad(rec, reason, kind, t)
+    if not CONFIG.Routing.Enabled or rec == nil or rec.isPatrol or not vector(rec.pos) then return nil end
+    S.badSpots = S.badSpots or {}
+    local ts = t or now()
+    local key = Routing.spotKey(rec.pos)
+    local old = S.badSpots[key]
+    local strikes = (old and old.strikes or 0) + 1
+    local base = math.max(1.0, tonumber(CONFIG.Routing.BadSpotCooldown) or 300.0)
+    local limit = math.max(base, tonumber(CONFIG.Routing.BadSpotMaxCooldown) or 1800.0)
+    local cooldown = math.min(limit, base * (2 ^ math.min(strikes - 1, 8)))
+    local entry = {
+        key = key, untilT = ts + cooldown, cooldown = cooldown, strikes = strikes,
+        reason = tostring(reason or "landing miss"), kind = tostring(kind or "miss"),
+        name = tostring(rec.name or "?"), pos = rec.pos,
+        firstAt = old and old.firstAt or ts, lastAt = ts,
+    }
+    S.badSpots[key] = entry
+    C.badSpotsMarked = (C.badSpotsMarked or 0) + 1
+    logLine(string.format("ROUTING bad spot key=%s kind=%s name=%s strikes=%d cooldown=%.0fs reason=%s",
+        key, entry.kind, entry.name, strikes, cooldown, entry.reason))
+    return entry
+end
+function Routing.stats(t)
+    local ts = t or now()
+    local active, badPermanent = 0, 0
+    S.badSpots = S.badSpots or {}
+    for _, entry in pairs(S.badSpots) do
+        if ts < entry.untilT then active += 1 end
+        badPermanent += 1
+    end
+    return {
+        enabled = CONFIG.Routing.Enabled == true,
+        activeBadSpots = active, knownBadSpots = badPermanent,
+        badSpotsMarked = C.badSpotsMarked or 0,
+        preflightRejected = C.routeRejected or 0,
+        arrivalMisses = C.teleportMisses or 0,
+        routesAvoided = C.routesAvoided or 0,
+    }
+end
+
 -- Перенос из work: instant / hops / steps. В steps не делаем один огромный
 -- финальный прыжок после исчерпания бюджета: продолжаем идти шагами до остатка.
 local function flyToward(gen, hold, character, serial, from, dest, rotation, attempt)
@@ -1327,7 +1411,21 @@ local function teleportToPoint(gen, rec, world, serial)
             setStatus("Телепорт отменён: нет пола", lastWhy)
             break
         end
-        local dest = Vector3.new(point.X, floorY + T.LiftHeight + raiseY, point.Z)
+        local landingY = floorY + T.LiftHeight + raiseY
+        if CONFIG.Routing.Enabled and not rec.isPatrol then
+            local gap = math.abs(landingY - raiseY - rec.pos.Y)
+            local limitGap = tonumber(CONFIG.Routing.MaxLandingVerticalGap) or 6.0
+            if gap > limitGap then
+                C.routeRejected = (C.routeRejected or 0) + 1
+                local why = string.format("площадка Y=%.1f далеко от предмета Y=%.1f (разница %.1f studs)",
+                    floorY + T.LiftHeight, rec.pos.Y, gap)
+                Routing.markBad(rec, why, "preflight", now())
+                logLine(string.format("ROUTING preflight reject item=%s %s; телепорт не расходуется", tostring(rec.name), why))
+                setStatus("Маршрут: площадка мимо цели, пропускаю", why)
+                return "unreachable", why
+            end
+        end
+        local dest = Vector3.new(point.X, landingY, point.Z)
         local okRot, rotation = pcall(function() return hrp.CFrame.Rotation end)
         if not okRot then rotation = nil end
         local okTarget, target = pcall(function()
@@ -1451,6 +1549,32 @@ local function teleportToPoint(gen, rec, world, serial)
                         task.wait(0.15)
                     end
                 else
+                    -- v4.6: «долетел» ещё не значит «предмет доступен». Проверяем
+                    -- фактическую дистанцию от места посадки до живого prompt.
+                    local landingOk, landingProblem = true, nil
+                    if CONFIG.Routing.Enabled and not rec.isPatrol then
+                        local cfgOk, maxD = promptConfigCheck(rec)
+                        local curPos = safeGet(rec.part, "Position")
+                        if vector(curPos) then rec.pos = curPos end
+                        if cfgOk and finite(maxD) and vector(rec.pos) then
+                            local dItem = vecDist(ww.position, rec.pos)
+                            local dyItem = math.abs(ww.position.Y - rec.pos.Y)
+                            local safeReach = maxD - CONFIG.RangeMargin
+                            if dItem > safeReach or dyItem > CONFIG.MaxVerticalDiff then
+                                landingOk = false
+                                landingProblem = string.format("посадка далеко от предмета: %.1f studs (лимит %.1f), перепад Y %.1f (лимит %.1f)",
+                                    dItem, safeReach, dyItem, CONFIG.MaxVerticalDiff)
+                            end
+                        end
+                    end
+                    if not landingOk then
+                        C.teleportMisses = (C.teleportMisses or 0) + 1
+                        Routing.markBad(rec, landingProblem, "arrival-miss", now())
+                        logLine(string.format("ROUTING arrival miss item=%s landed=%s target=%s moved=%.1f %s",
+                            label, tostring(ww.position), tostring(rec.pos), movedAway, tostring(landingProblem)))
+                        setStatus("Маршрут: посадка мимо «" .. label .. "», площадка в карантине", landingProblem)
+                        return "unreachable", landingProblem
+                    end
                     rec.distance = vecDist(ww.position, rec.pos)
                     logLine("teleported OK [" .. tostring(flyMode) .. "] -> " .. label .. " pos=" .. tostring(ww.position) .. " state=" .. tostring(ww.stateName))
                     return "arrived", ""
@@ -2478,6 +2602,19 @@ local function automaticCandidates(world, t)
         if S.attempts[p] ~= nil then allowed = false end
         if (S.skipUntil and S.skipUntil[p] and t < S.skipUntil[p]) then allowed = false end
         if rec.distance > (CONFIG.MaxTargetDistance or 500) then allowed = false end
+        if allowed then
+            local isBad, badEntry = Routing.isBad(rec, t)
+            if isBad then
+                allowed = false
+                S.routeSkipped = S.routeSkipped or {}
+                if not S.routeSkipped[p] then
+                    S.routeSkipped[p] = true
+                    C.routesAvoided = (C.routesAvoided or 0) + 1
+                    logLine(string.format("ROUTING skip item=%s at quarantined spot %s (%s), ещё %.0fs",
+                        tostring(rec.name), tostring(badEntry.key), tostring(badEntry.reason), math.max(0, badEntry.untilT - t)))
+                end
+            end
+        end
         if allowed then filtered[#filtered + 1] = rec end
     end
     table.sort(filtered, function(a, b)
@@ -4036,7 +4173,7 @@ local function createUi()
         round(versionPill, 9)
         outline(versionPill, theme.stroke, 1, 0.25)
         make("TextLabel", {
-            Name = "Version", BackgroundTransparency = 1, Text = "v4.3", TextColor3 = theme.accentSoft,
+            Name = "Version", BackgroundTransparency = 1, Text = "v4.6", TextColor3 = theme.accentSoft,
             Font = medium, TextSize = math.max(8, math.floor(10 * scale)),
             TextXAlignment = Enum.TextXAlignment.Center, TextYAlignment = Enum.TextYAlignment.Center,
             Size = UDim2.new(1, 0, 1, 0), ZIndex = 4,
@@ -4272,7 +4409,7 @@ function saveLog()
     if not CONFIG.WriteLog or type(API.writefile) ~= "function" then return false end
     local ok = pcall(function()
         local lines = {
-            "=== YBA Item Scout 4.3 — журнал последнего запуска ===",
+            "=== YBA Item Scout 4.6 — журнал последнего запуска ===",
             "confirmed считается ТОЛЬКО по проверенной функции CONFIG.Feedback.",
             "Исчезновение модели после fireproximityprompt — unknown, не собранный предмет.",
             string.format("confirmed=%d sent=%d attempts=%d ignored=%d unknown=%d lostVisibility=%d errors=%d",
@@ -4432,6 +4569,8 @@ Exported.GetState = function()
             effectiveGap = Rate.gap(), effectiveWindowCount = Rate.effectiveCount(),
             patrolVisited = C.patrolVisited or 0, patrolFailed = C.patrolFailed or 0,
             teleportCount = C.teleportCount or 0, travelMode = CONFIG.TravelMode,
+            badSpotsMarked = C.badSpotsMarked or 0, routeRejected = C.routeRejected or 0,
+            teleportMisses = C.teleportMisses or 0, routesAvoided = C.routesAvoided or 0,
             salesCompleted = C.salesCompleted or 0, itemsSold = C.itemsSold or 0, moneyGained = C.moneyGained or 0,
             salesFailed = C.salesFailed or 0,
             inventoryConfirmed = C.inventoryConfirmed or 0, inventoryFeedback = CONFIG.InventoryFeedback == true,
@@ -4457,12 +4596,13 @@ Exported.GetState = function()
             inProgress = S.buyInProgress == true, lastError = S.lastBuyError,
             statusText = Buyer and Buyer.statusText() or nil,
         },
+        routing = Routing.stats(now()),
         apiAvailable = type(API.fire) == "function",
         targets = describeTargets(world),
         logs = S.logs,
     }
 end
-Exported._debug = { S = S, C = C, Rate = Rate, MoveBudget = MoveBudget, API = API, Config = CONFIG, pathMatches = pathMatches, Buyer = Buyer }
+Exported._debug = { S = S, C = C, Rate = Rate, MoveBudget = MoveBudget, API = API, Config = CONFIG, pathMatches = pathMatches, Buyer = Buyer, Routing = Routing }
 
 if ENV then
     ENV.YbaItemScout = Exported
@@ -4499,7 +4639,7 @@ else
     setStatus("Нет fireproximityprompt: доступен только скан", "подбор не выполняется; собранных предметов нет")
 end
 refreshUi(true)
-print(string.format("[YBA-SCOUT v4.3] ready | travel=%s | sell=%s | pickupFeedback=%s | autoStart=%s | autoPlay=%s | autoSkip=%s | autoBuyLucky=%s | fireproximityprompt=%s | writefile=%s | UI=%s",
+print(string.format("[YBA-SCOUT v4.6] ready | travel=%s | sell=%s | pickupFeedback=%s | autoStart=%s | autoPlay=%s | autoSkip=%s | autoBuyLucky=%s | fireproximityprompt=%s | writefile=%s | UI=%s",
     tostring(CONFIG.TravelMode),
     tostring(CONFIG.Sell.Enabled),
     CONFIG.InventoryFeedback and "inventory" or (type(CONFIG.Feedback) == "function" and "custom" or "none"),
